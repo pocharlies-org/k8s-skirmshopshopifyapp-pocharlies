@@ -54,8 +54,8 @@ configMapGenerator:
 images:
   - name: shopify-app
     newName: harbor.lan.e-dani.com/homelab/skirmshopshopifyapp
-    newTag: sc6810-mirror-abort-20261127
-    digest: sha256:e25c8d753c59c685c106ea9ba65098b74ece102b74f03d5642e4f36e613d90d2
+    newTag: sc8839-offer-relink-20261228
+    digest: sha256:7c4883f78aa487c3539730a2de097ad7e1613a7ec9224cb46f6e27b3cc21b547
 
 patches:
   # App = "Pocharlies Catalog RAG Sync" (legacy skirmshopshopifyapp). Embedded at
