@@ -54,8 +54,8 @@ configMapGenerator:
 images:
   - name: shopify-app
     newName: harbor.lan.e-dani.com/homelab/skirmshopshopifyapp
-    newTag: sc8839-offer-relink-20261228
-    digest: sha256:7c4883f78aa487c3539730a2de097ad7e1613a7ec9224cb46f6e27b3cc21b547
+    newTag: redirect-al-archivar-20261231
+    digest: sha256:72c85fa46d037a6b0ffab34a4a3f9d3424851ebb9019330b01254288c306bf63
 
 patches:
   # App = "Pocharlies Catalog RAG Sync" (legacy skirmshopshopifyapp). Embedded at
@@ -106,6 +106,10 @@ patches:
                   # se publican. Kill-switch global: poner "false" aquí.
                   - { name: CATALOG_CREATE_DRAFT_ENABLED, value: "true" }
                   - { name: CATALOG_IMPORT_ENABLED, value: "true" }
+                  # Al archivar un producto se crea /products/<handle> -> sustituto o
+                  # colección (skirmshopshopifyapp#196). "dry-run" solo lo apunta en
+                  # el log; "off" lo apaga.
+                  - { name: ARCHIVE_REDIRECT_MODE, value: "on" }
                   # SC-5978: pool de Prisma del web de rag-app. El base del framework
                   # fija connection_limit=5 (→10 físicas/pod: el framework crea su
                   # propio PrismaClient además del de la app). rag-app es el único
