@@ -74,7 +74,7 @@ async function rfetch(url,opts={},tries=FETCH_ATTEMPTS){
         await sleep(Math.min(1500*(a+1),Math.max(0,runRemainingMs())));
         continue;
       }
-      return {status:response.status,body:await response.text()};
+      return {status:response.status,cookies:response.headers.getSetCookie(),body:await response.text()};
     }catch(e){
       last=new Error(`request ${target} attempt=${a+1}/${tries}: ${e.message}`);
       console.warn(last.message);
@@ -92,6 +92,9 @@ function stripHtml(s){return (s||"").replace(/<[^>]+>/g," ").replace(/\s+/g," ")
 async function jget(url,opts={}){const r=await rfetch(url,opts);if(r.status<200||r.status>=300)throw new Error("HTTP "+r.status+" "+url);return JSON.parse(r.body);}
 // Write one channel_offer (NL match or NL_NOMATCH marker) + its product edge into
 // catalogo — the same shape app/services/catalogo/channel-offers.server.ts uses.
+// The storefront price carries VAT; channel_offer keeps net prices (vat_incl=false), as
+// picqer-price-sync writes them, and the Prices tab adds the VAT back.
+const netPrice=gross=>Math.round(Number(gross)/1.21*100)/100;
 async function writeChannelOffer(id,sku,channel,price,handle,title,hash){
   const now=new Date().toISOString();
   await db.$executeRawUnsafe(`INSERT INTO catalogo.channel_offer (id, title, sku, channel, kind, price, currency, vat_incl, observed_at, content_hash)
@@ -102,7 +105,17 @@ async function writeChannelOffer(id,sku,channel,price,handle,title,hash){
     id, title, sku, channel, price, now, hash);
   await db.$executeRawUnsafe(`INSERT INTO catalogo.product_channel_offer (product_id, channel_offer_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, handle, id);
 }
-async function storeMap(host){const m=new Map();for(let p=1;p<=80;p++){const j=await jget(`https://${host}/products.json?limit=250&page=${p}`,{headers:{Accept:"application/json"}});const ps=j.products||[];if(!ps.length)break;for(const pr of ps){const prim=(pr.variants||[])[0]||{};const sku=norm(prim.sku);m.set(pr.handle,{handle:pr.handle,title:pr.title||"",body:stripHtml(pr.body_html),vendor:pr.vendor||"",sku,price:Number(prim.price)||null});}if(ps.length<250)break;await sleep(450);}return m;}
+// Shopify answers in the currency of the caller's country: from the cluster skirmshop.nl gives USD
+// (measured 2027-01-01: 32.00 for a 35.35 EUR product). Ask for EUR and refuse anything else.
+async function storePage(host,p){
+  const url=`https://${host}/products.json?limit=250&page=${p}&currency=EUR`;
+  const r=await rfetch(url,{headers:{Accept:"application/json"}});
+  if(r.status<200||r.status>=300)throw new Error("HTTP "+r.status+" "+url);
+  const currency=r.cookies.map(c=>/^cart_currency=([^;]+)/.exec(c)?.[1]).find(Boolean);
+  if(currency!=="EUR")throw new Error(`${host} answered in ${currency||"an unknown currency"}, not EUR`);
+  return JSON.parse(r.body);
+}
+async function storeMap(host){const m=new Map();for(let p=1;p<=80;p++){const j=await storePage(host,p);const ps=j.products||[];if(!ps.length)break;for(const pr of ps){const prim=(pr.variants||[])[0]||{};const sku=norm(prim.sku);m.set(pr.handle,{handle:pr.handle,title:pr.title||"",body:stripHtml(pr.body_html),vendor:pr.vendor||"",sku,price:Number(prim.price)||null});}if(ps.length<250)break;await sleep(450);}return m;}
 async function llm(messages,max_tokens=300){const r=await rfetch(`${LURL}/v1/chat/completions`,{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+LKEY},body:JSON.stringify({model:MODEL,messages,temperature:0,max_tokens})});if(r.status<200||r.status>=300)throw new Error("llm HTTP "+r.status+": "+r.body.slice(0,150));const j=JSON.parse(r.body);return (j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)||"";}
 function parseJson(s){const m=(s||"").match(/\{[\s\S]*\}/);if(!m)return null;try{return JSON.parse(m[0]);}catch{return null;}}
 
@@ -173,7 +186,7 @@ function parseJson(s){const m=(s||"").match(/\{[\s\S]*\}/);if(!m)return null;try
     }catch(e){ llmErrors++; decisions.push({es:t.id,result:"llm-error-stage2",err:e.message}); continue; }
     if(conf2&&conf2.same===true&&Number(conf2.confidence)>=MIN_CONF&&cand.price!=null){
       matched++;
-      offers.push({id:`channel:NL:${t.sku}`,sku:t.sku,channel:"NL",price:Number(cand.price),handle:t.id,title:esStore.title||t.title,hash:`llm:${cand.sku}:${(conf2.confidence).toFixed(2)}`});
+      offers.push({id:`channel:NL:${t.sku}`,sku:t.sku,channel:"NL",price:netPrice(cand.price),handle:t.id,title:esStore.title||t.title,hash:`llm:${cand.sku}:${(conf2.confidence).toFixed(2)}`});
       decisions.push({es:t.id,es_title:esStore.title||t.title,nl:cand.sku,nl_title:cand.title,nl_price:cand.price,conf:conf2.confidence,result:"MATCH",reason:conf2.reason});
     }else{
       nomatch++; markers.push(mk(t)); decisions.push({es:t.id,es_title:esStore.title||t.title,nl_cand:cand.title,result:"reject-stage2",conf:conf2&&conf2.confidence,reason:conf2&&conf2.reason});
