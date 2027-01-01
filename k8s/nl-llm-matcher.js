@@ -122,6 +122,8 @@ async function storeMap(host,country){const m=new Map();for(let p=1;p<=80;p++){c
 // The NL price of a linked ES product is what the Dutch shop asks for its cheapest sibling on sale
 // (same productcode_supplier, or the pair the LLM confirmed). Picqer only says who the sibling is:
 // its price differs from the shop's for 1 in 5 (measured 2027-01-01). Writes only what changed.
+// Active products only: a draft can share an old offer with an active one, and refreshing both made
+// each run overwrite the other's price (SP-CCT-TMG-021 and its draft SP-CCT-TMG-023).
 async function refreshLinked(nl,pq){
   const shop=new Map(); for(const c of nl)for(const [sku,price] of c.variants)if(sku&&price>0&&!(shop.get(sku)<=price))shop.set(sku,price);
   const bySup=new Map(); let both=0,same=0;
@@ -138,7 +140,7 @@ async function refreshLinked(nl,pq){
         JOIN catalogo.channel_offer co ON co.id = pco.channel_offer_id
        WHERE pco.product_id = p.id AND co.channel = 'NL'
        ORDER BY co.observed_at DESC NULLS LAST, co.id LIMIT 1) o ON true
-    WHERE p.deleted_at IS NULL AND p.sku IS NOT NULL`);
+    WHERE p.deleted_at IS NULL AND p.status = 'active' AND p.sku IS NOT NULL`);
   let linked=0,changed=0;
   for(const r of rows){
     const llmSku=/^llm:(.+):[^:]+$/.exec(r.hash||"")?.[1];
