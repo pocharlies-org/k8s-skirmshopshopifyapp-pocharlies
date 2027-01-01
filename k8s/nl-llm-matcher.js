@@ -11,6 +11,8 @@
  * NL_NOMATCH marker (skip) so the next run never re-LLMs it. Match provenance in
  * channel_offer.content_hash = "llm:<nl_sku>:<conf>" (reversible). Audit = stdout.
  * v1: NL_NOMATCH markers are permanent (a v2 can expire them after N days).
+ * Before the LLM it refreshes the price of the pairs already linked (supplier code or
+ * an earlier match) from the same read of the Dutch shop: see refreshLinked.
  * SC-5827: reads and writes `catalogo` directly (was: brain channel-offers/
  * comparison + push-ingest); runs in the rag-app image (@prisma/client) with this
  * script from a ConfigMap.
@@ -106,28 +108,64 @@ async function writeChannelOffer(id,sku,channel,price,handle,title,hash){
   await db.$executeRawUnsafe(`INSERT INTO catalogo.product_channel_offer (product_id, channel_offer_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, handle, id);
 }
 // Shopify answers in the currency of the caller's country: from the cluster skirmshop.nl gives USD
-// (measured 2027-01-01: 32.00 for a 35.35 EUR product). Ask for EUR and refuse anything else.
-async function storePage(host,p){
-  const url=`https://${host}/products.json?limit=250&page=${p}&currency=EUR`;
+// (measured 2027-01-01: 32.00 for a 35.95 EUR product). Ask for EUR and refuse anything else. The
+// country sets the VAT inside the price: without it the same product is 35.35 (German VAT).
+async function storePage(host,country,p){
+  const url=`https://${host}/products.json?limit=250&page=${p}&currency=EUR&country=${country}`;
   const r=await rfetch(url,{headers:{Accept:"application/json"}});
   if(r.status<200||r.status>=300)throw new Error("HTTP "+r.status+" "+url);
   const currency=r.cookies.map(c=>/^cart_currency=([^;]+)/.exec(c)?.[1]).find(Boolean);
   if(currency!=="EUR")throw new Error(`${host} answered in ${currency||"an unknown currency"}, not EUR`);
   return JSON.parse(r.body);
 }
-async function storeMap(host){const m=new Map();for(let p=1;p<=80;p++){const j=await storePage(host,p);const ps=j.products||[];if(!ps.length)break;for(const pr of ps){const prim=(pr.variants||[])[0]||{};const sku=norm(prim.sku);m.set(pr.handle,{handle:pr.handle,title:pr.title||"",body:stripHtml(pr.body_html),vendor:pr.vendor||"",sku,price:Number(prim.price)||null});}if(ps.length<250)break;await sleep(450);}return m;}
+async function storeMap(host,country){const m=new Map();for(let p=1;p<=80;p++){const j=await storePage(host,country,p);const ps=j.products||[];if(!ps.length)break;for(const pr of ps){const prim=(pr.variants||[])[0]||{};const sku=norm(prim.sku);m.set(pr.handle,{handle:pr.handle,title:pr.title||"",body:stripHtml(pr.body_html),vendor:pr.vendor||"",sku,price:Number(prim.price)||null,variants:(pr.variants||[]).map(v=>[norm(v.sku),Number(v.price)||0])});}if(ps.length<250)break;await sleep(450);}return m;}
+// The NL price of a linked ES product is what the Dutch shop asks for its cheapest sibling on sale
+// (same productcode_supplier, or the pair the LLM confirmed). Picqer only says who the sibling is:
+// its price differs from the shop's for 1 in 5 (measured 2027-01-01). Writes only what changed.
+async function refreshLinked(nl,pq){
+  const shop=new Map(); for(const c of nl)for(const [sku,price] of c.variants)if(sku&&price>0&&!(shop.get(sku)<=price))shop.set(sku,price);
+  const bySup=new Map(); let both=0,same=0;
+  for(const [sku,price] of shop){
+    const p=pq.get(sku); if(!p||/^(sp-|uk-?|us-?)/.test(sku))continue;
+    const sup=norm(p.sup); if(sup)bySup.set(sup,[...(bySup.get(sup)||[]),sku]);
+    if(p.price>0){both++; if(Math.abs(netPrice(price)-p.price)<=0.02)same++;}
+  }
+  // Most prices match Picqer's net (81 %); with another VAT or currency almost none does (1 %).
+  if(!both||same/both<0.5)throw new Error(`Dutch shop prices do not look like EUR with Dutch VAT: ${same}/${both} match Picqer`);
+  const rows=await db.$queryRawUnsafe(`SELECT p.id, p.sku, p.title, o.price, o.content_hash AS hash
+    FROM catalogo.product p JOIN LATERAL (
+      SELECT co.price, co.content_hash FROM catalogo.product_channel_offer pco
+        JOIN catalogo.channel_offer co ON co.id = pco.channel_offer_id
+       WHERE pco.product_id = p.id AND co.channel = 'NL'
+       ORDER BY co.observed_at DESC NULLS LAST, co.id LIMIT 1) o ON true
+    WHERE p.deleted_at IS NULL AND p.sku IS NOT NULL`);
+  let linked=0,changed=0;
+  for(const r of rows){
+    const llmSku=/^llm:(.+):[^:]+$/.exec(r.hash||"")?.[1];
+    const sibs=bySup.get(norm(pq.get(norm(r.sku))?.sup))||(shop.has(llmSku)?[llmSku]:[]);
+    if(!sibs.length)continue;
+    linked++;
+    const sku=sibs.reduce((a,b)=>shop.get(b)<shop.get(a)?b:a), price=netPrice(shop.get(sku));
+    if(Math.abs(price-Number(r.price))<=0.01)continue;
+    changed++;
+    console.log(`nl_price product=${r.id} source=${sku} from=${Number(r.price)} to=${price}`);
+    if(APPLY)await writeChannelOffer(`channel:NL:${r.sku}`,r.sku,"NL",price,r.id,r.title,sku===llmSku?r.hash:`nl-shop-net:${sku}`);
+  }
+  console.log(`linked_on_sale=${linked} price_changed=${changed} match_picqer=${same}/${both} APPLY=${APPLY}`);
+}
 async function llm(messages,max_tokens=300){const r=await rfetch(`${LURL}/v1/chat/completions`,{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+LKEY},body:JSON.stringify({model:MODEL,messages,temperature:0,max_tokens})});if(r.status<200||r.status>=300)throw new Error("llm HTTP "+r.status+": "+r.body.slice(0,150));const j=JSON.parse(r.body);return (j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)||"";}
 function parseJson(s){const m=(s||"").match(/\{[\s\S]*\}/);if(!m)return null;try{return JSON.parse(m[0]);}catch{return null;}}
 
 (async()=>{
   console.log(`nl-llm-matcher start APPLY=${APPLY} BATCH=${BATCH} TOPK=${TOPK} MODEL=${MODEL} MIN_CONF=${MIN_CONF} FETCH_TIMEOUT_MS=${FETCH_TIMEOUT_MS} FETCH_ATTEMPTS=${FETCH_ATTEMPTS} RUN_BUDGET_MS=${RUN_BUDGET_MS} COMPLETION_RESERVE_MS=${COMPLETION_RESERVE_MS}`);
   // 1. NL storefront candidates + price
-  const nlMap=await storeMap("skirmshop.nl"); const nl=[...nlMap.values()];
-  const esMap=await storeMap("skirmshop.es");
+  const nlMap=await storeMap("skirmshop.nl","NL"); const nl=[...nlMap.values()];
+  const esMap=await storeMap("skirmshop.es","ES");
   // Picqer enrich: sku -> {name, weight, sup}
   const pq=new Map(); let poff=0;
-  for(;;){const rows=await jget(`${PBASE}/products?offset=${poff}`,{headers:{Authorization:PAUTH,Accept:"application/json","User-Agent":"matcher"}});if(!rows.length)break;for(const p of rows)pq.set(norm(p.productcode),{name:p.name||"",weight:p.weight||null,sup:p.productcode_supplier||""});poff+=rows.length;if(rows.length<100)break;await sleep(110);}
+  for(;;){const rows=await jget(`${PBASE}/products?offset=${poff}`,{headers:{Authorization:PAUTH,Accept:"application/json","User-Agent":"matcher"}});if(!rows.length)break;for(const p of rows)pq.set(norm(p.productcode),{name:p.name||"",weight:p.weight||null,sup:p.productcode_supplier||"",price:Number(p.price)||0});poff+=rows.length;if(rows.length<100)break;await sleep(110);}
   console.log(`nl_candidates=${nl.length} es_store=${esMap.size} picqer=${pq.size}`);
+  await refreshLinked(nl,pq);
   // TF-IDF over NL names (storefront title + picqer name)
   const df=new Map(); const nlTok=nl.map(c=>{const t=toks(c.title+" "+((pq.get(c.sku)||{}).name||""));t.forEach(w=>df.set(w,(df.get(w)||0)+1));return t;});
   const N=nl.length; const idf=w=>Math.log((N+1)/((df.get(w)||0)+1));

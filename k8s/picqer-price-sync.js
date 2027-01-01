@@ -30,7 +30,7 @@
  * and its family instead of the full sweep: resolve the product in Picqer, take
  * its productcode_supplier, refresh every ES sibling (SP-…) that shares it
  * (the NL case: the NL sibling's price changed and each ES's channel:NL: must
- * follow), reading the current catalogo row per ES by sku (so the SOLO mode
+ * follow, at the price the Dutch shop asks for it), reading the current catalogo row per ES by sku (so the SOLO mode
  * needs no storefront map). Irrelevant (no SP- sibling) → exit 0 in
  * seconds. Without SOLO → the sweep above, untouched (it is the declared net:
  * gap-fill of never-edited products is not an event, C-1).
@@ -84,6 +84,18 @@ async function writeNl(sku,price,handle,hash){
       observed_at = EXCLUDED.observed_at, content_hash = EXCLUDED.content_hash`, id, sku, price, now, hash);
   await db.$executeRawUnsafe(`INSERT INTO catalogo.product_channel_offer (product_id, channel_offer_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, handle, id);
 }
+// What the Dutch shop asks for one sku, VAT off; null when it is not on sale there. country=NL sets
+// the VAT inside the price (without it the shop answers with the German one).
+async function shopNet(sku){
+  const q=new URLSearchParams({q:sku,country:"NL","resources[type]":"product","resources[limit]":"10","resources[options][fields]":"variants.sku","resources[options][unavailable_products]":"show"});
+  const found=(await jget(`https://skirmshop.nl/search/suggest.json?${q}`,{headers:{Accept:"application/json"}})).resources?.results?.products||[];
+  for(const p of found){
+    const full=await jget(`https://skirmshop.nl/products/${p.handle}.js?country=NL`,{headers:{Accept:"application/json"}});
+    const v=(full.variants||[]).find(x=>norm(x.sku)===norm(sku)&&x.price>0);
+    if(v) return Math.round(v.price/1.21)/100;
+  }
+  return null;
+}
 // SOLO mode (SC-5887, B2b de SC-5806): the sweep's rules over one product and its
 // supplier family, in seconds and without the storefront map. The event Job runs
 // this; the CronJob (no SOLO) keeps running the full sweep as the declared net.
@@ -103,9 +115,12 @@ async function solo(code){
   }
   const esSibs=family.filter(r=>/^sp-/i.test(String(r.productcode||"")));
   if(!esSibs.length){ console.log(`SOLO=${code}: sin hermano SP- (supplier ${supRaw||"sin supplier"}) — irrelevante, salida rapida`); return; }
-  // NL net (ex-VAT) = the cheapest non-ES/UK/US sibling price under this supplier — the sweep's rule.
-  let supNl=null;
-  for(const r of family){ const price=Number(r.price)||0; if(!isOtherChan(norm(r.productcode))&&price>0&&(supNl==null||price<supNl)) supNl=price; }
+  // NL net (ex-VAT) = the cheapest non-ES/UK/US sibling under this supplier, at the Dutch shop's price:
+  // Picqer's differs for 1 in 5 (measured 2027-01-01). Picqer's counts only when none is on sale there.
+  const nlSibs=family.filter(r=>!isOtherChan(norm(r.productcode))&&Number(r.price)>0);
+  const onSale=[]; for(const r of nlSibs){ const net=await shopNet(String(r.productcode).trim()); if(net!=null) onSale.push(net); }
+  const nets=onSale.length?onSale:nlSibs.map(r=>Number(r.price));
+  const supNl=nets.length?Math.min(...nets):null, nlSource=onSale.length?"nl-shop-net":"picqer-nl-net";
   const costRows=[], nlRows=[];
   for(const e of esSibs){
     const codeN=norm(e.productcode);
@@ -123,9 +138,9 @@ async function solo(code){
       if(!mismatch){ const key=(sup||skuOrig);
         costRows.push({ key, cost, handle }); }
     }
-    // NL refresh-on-change from the Picqer net (ex-VAT), same 0.01 band as the sweep.
+    // NL refresh-on-change, same 0.01 band as the sweep.
     if(supNl!=null&&(b.nlRaw==null||Math.abs(Number(supNl)-Number(b.nlRaw))>0.01)){
-      nlRows.push({ sku: skuOrig, price: Number(supNl), handle, hash: `picqer-nl-net:${supNl}` });
+      nlRows.push({ sku: skuOrig, price: Number(supNl), handle, hash: `${nlSource}:${supNl}` });
     }
     await sleep(110);
   }
