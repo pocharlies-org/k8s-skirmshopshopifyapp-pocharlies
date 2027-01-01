@@ -54,8 +54,8 @@ configMapGenerator:
 images:
   - name: shopify-app
     newName: harbor.lan.e-dani.com/homelab/skirmshopshopifyapp
-    newTag: redirect-al-archivar-20261231
-    digest: sha256:72c85fa46d037a6b0ffab34a4a3f9d3424851ebb9019330b01254288c306bf63
+    newTag: catalogo-ruta-viva-20270101
+    digest: sha256:f783858a24976919046d0dc8e79725e13dd8af1ef9a14c105076f6e46e657871
 
 patches:
   # App = "Pocharlies Catalog RAG Sync" (legacy skirmshopshopifyapp). Embedded at
